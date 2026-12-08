@@ -1,0 +1,556 @@
+from __future__ import annotations
+
+import copy
+import json
+import re
+import urllib.error
+import urllib.parse
+import urllib.request
+from typing import Any
+
+PROVIDER_KEY = "antigravity"
+SERVICE_NAME = f"ai.provider.{PROVIDER_KEY}"
+DISPLAY_NAME = "Antigravity CLI"
+DEFAULT_EXECUTABLE = "agy"
+STDERR_TAIL_CHARS = 2000
+
+OPTION_DEFAULT = "default"
+MODE_CHOICES = (OPTION_DEFAULT, "plan", "accept-edits", "auto")
+EFFORT_CHOICES = (OPTION_DEFAULT, "low", "medium", "high", "xhigh", "max")
+MODEL_PROVIDER_CHOICES = (OPTION_DEFAULT, "gemini")
+SKIP_PERMISSIONS_FLAG = "--dangerously-skip-permissions"
+
+_TRUE_STRINGS = ("1", "true", "yes", "on")
+_FALSE_STRINGS = ("", "0", "false", "no", "off")
+_IDENTIFIER_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
+_ANSI_PATTERN = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]")
+
+_METADATA: dict[str, Any] = {
+    "provider": PROVIDER_KEY,
+    "display_name": DISPLAY_NAME,
+    "icon": "icon-[ri--planet-line]",
+    "default_executable": DEFAULT_EXECUTABLE,
+    "supports_native_session": True,
+    "supports_model_override": True,
+    "supports_dynamic_mcp": False,
+    "suggested_models": [
+        "gemini-4-neon-high",
+        "gemini-4-carbon-high",
+        "gemini-4-hydrogen-high",
+        "claude-opus-5-5-high",
+        "claude-sonnet-5-5-high",
+    ],
+    "credential_fields": [
+        {
+            "key": "GEMINI_API_KEY",
+            "label": "Gemini API Key",
+            "type": "secret",
+            "placeholder": "AIza...",
+            "description": "直连 Gemini Developer API 时填写（需在全局选项中将「模型提供方」设为 gemini）；留空则使用 Runner HOME 中的登录态或 ADC。",
+        },
+        {
+            "key": "GOOGLE_GEMINI_BASE_URL",
+            "label": "API Base URL",
+            "type": "url",
+            "placeholder": "https://generativelanguage.googleapis.com",
+            "description": "使用 Gemini API Key 模式时的自定义中转或代理网关地址；留空使用官方默认地址。",
+        },
+        {
+            "key": "AGY_ADC_AUTH",
+            "label": "启用 GCP ADC 认证",
+            "type": "select",
+            "choices": [
+                {"value": "", "label": "关闭（默认）"},
+                {"value": "true", "label": "启用（AGY_ADC_AUTH=true）"},
+            ],
+            "default": "",
+            "description": "无头企业环境使用 Google Cloud Application Default Credentials 时启用。",
+        },
+        {
+            "key": "GOOGLE_CLOUD_QUOTA_PROJECT",
+            "label": "GCP 配额项目 ID",
+            "type": "text",
+            "placeholder": "my-gcp-project-id",
+            "description": "启用 ADC 认证时可选指定配额项目 ID。",
+        },
+        {
+            "key": "GOOGLE_CLOUD_LOCATION",
+            "label": "GCP 区域",
+            "type": "text",
+            "placeholder": "global",
+            "description": "启用 ADC 认证时可选指定区域（如 global、us-central1）。",
+        },
+    ],
+    "secret_env_keys": ["GEMINI_API_KEY"],
+    "option_fields": [
+        {
+            "key": "mode",
+            "label": "执行模式",
+            "type": "select",
+            "choices": [
+                {"value": OPTION_DEFAULT, "label": "默认（遵循 CLI 配置）"},
+                {"value": "plan", "label": "plan（先规划再改动）"},
+                {"value": "accept-edits", "label": "accept-edits（自动批准工作区文件编辑）"},
+                {"value": "auto", "label": "auto（自动批准编辑与安全命令，需沙箱支持）"},
+            ],
+            "default": OPTION_DEFAULT,
+            "dangerous_values": [],
+            "description": "对应 --mode，选「默认」时不传该参数。非交互模式下需要审批的操作会被拒绝。",
+        },
+        {
+            "key": "skip_permissions",
+            "label": "跳过所有权限确认",
+            "type": "bool",
+            "default": False,
+            "dangerous": True,
+            "description": "对应 --dangerously-skip-permissions：自动批准包括命令执行与写文件在内的所有工具调用，只应在隔离的 Runner 中使用。",
+        },
+        {
+            "key": "effort",
+            "label": "推理强度",
+            "type": "select",
+            "choices": [
+                {"value": OPTION_DEFAULT, "label": "默认"},
+                {"value": "low", "label": "low"},
+                {"value": "medium", "label": "medium"},
+                {"value": "high", "label": "high"},
+                {"value": "xhigh", "label": "xhigh"},
+                {"value": "max", "label": "max"},
+            ],
+            "default": OPTION_DEFAULT,
+            "dangerous_values": [],
+            "description": "对应 --effort，控制当前会话的推理强度（取决于所选模型是否支持）。",
+        },
+        {
+            "key": "model_provider",
+            "label": "模型提供方",
+            "type": "select",
+            "choices": [
+                {"value": OPTION_DEFAULT, "label": "默认（Antigravity 账号 / ADC）"},
+                {"value": "gemini", "label": "Gemini API Key 直连（--settings modelProvider=gemini）"},
+            ],
+            "default": OPTION_DEFAULT,
+            "dangerous_values": [],
+            "description": "选「Gemini API Key 直连」时按次传入 --settings '{\"modelProvider\":\"gemini\"}'，需同时配置 GEMINI_API_KEY。",
+        },
+        {
+            "key": "sandbox",
+            "label": "启用终端沙箱",
+            "type": "bool",
+            "default": False,
+            "dangerous": False,
+            "description": "对应 --sandbox，限制 Agent 启动的本地命令在操作系统沙箱内运行。",
+        },
+        {
+            "key": "disable_slash_commands",
+            "label": "禁用斜杠命令展开",
+            "type": "bool",
+            "default": False,
+            "dangerous": False,
+            "description": "对应 --disable-slash-commands，避免以 / 开头的提示词被解析为 CLI 斜杠命令或 Skill。",
+        },
+    ],
+}
+
+
+def _tail(text: str, limit: int = STDERR_TAIL_CHARS) -> str:
+    stripped = str(text or "").strip()
+    if len(stripped) <= limit:
+        return stripped
+    return stripped[-limit:]
+
+
+def _string_list(value: Any, field_name: str) -> list[str]:
+    if value in (None, ""):
+        return []
+    if not isinstance(value, (list, tuple)):
+        raise ValueError(f"{field_name} 必须是字符串列表。")
+    return [str(item) for item in value]
+
+
+def _select_option(options: dict[str, Any], key: str, choices: tuple[str, ...], label: str) -> str:
+    value = str(options.get(key) or OPTION_DEFAULT).strip()
+    if value not in choices:
+        raise ValueError(f"不支持的 Antigravity {label}：{value}")
+    return value
+
+
+def _bool_option(value: Any, field_name: str) -> bool:
+    if value is None:
+        return False
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in _TRUE_STRINGS:
+            return True
+        if normalized in _FALSE_STRINGS:
+            return False
+    raise ValueError(f"选项 {field_name} 必须是布尔值。")
+
+
+def _validate_identifier(value: str, label: str) -> str:
+    if value and not _IDENTIFIER_PATTERN.match(value):
+        raise ValueError(f"不合法的 Antigravity {label}：{value}")
+    return value
+
+
+def _int_or_none(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value)
+    return None
+
+
+def _stringify(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    return json.dumps(value, ensure_ascii=False)
+
+
+class AntigravityProvider:
+    def get_metadata(self) -> dict[str, Any]:
+        return copy.deepcopy(_METADATA)
+
+    def create_parse_state(self) -> dict[str, Any]:
+        return {
+            "session_id": "",
+            "error_emitted": False,
+            "emitted_errors": [],
+            "started_tool_ids": [],
+            "finished_tool_ids": [],
+            "text_emitted": False,
+            "last_text_step": None,
+            "tool_since_text": False,
+            "thought_emitted": False,
+            "last_thought_step": None,
+            "tool_since_thought": False,
+        }
+
+    def build_version_command(self, executable: str) -> list[str]:
+        return [str(executable or DEFAULT_EXECUTABLE), "--version"]
+
+    def build_list_models_command(self, executable: str) -> list[str]:
+        return [str(executable or DEFAULT_EXECUTABLE), "models"]
+
+    def parse_models_output(self, stdout: str, stderr: str = "") -> list[str]:
+        cleaned = _ANSI_PATTERN.sub("", stdout or "")
+        models: list[str] = []
+        for raw_line in cleaned.splitlines():
+            line = raw_line.strip()
+            if not line or line.endswith((":", "...")) or line.lower().startswith("fetching "):
+                continue
+            token = line.split("\t", 1)[0].split(None, 1)[0].strip()
+            if _IDENTIFIER_PATTERN.match(token) and token.lower() not in {"available", "models", "model", "name"}:
+                models.append(token)
+        return list(dict.fromkeys(models))
+
+    def list_models(self, request: dict[str, Any]) -> list[str]:
+        options = request.get("options") if isinstance(request.get("options"), dict) else {}
+        model_provider = _select_option(options, "model_provider", MODEL_PROVIDER_CHOICES, "模型提供方")
+        if model_provider != "gemini":
+            return []
+        env = request.get("env") if isinstance(request.get("env"), dict) else {}
+        api_key = str(env.get("GEMINI_API_KEY") or "").strip()
+        if not api_key:
+            raise ValueError("未配置 GEMINI_API_KEY，无法从 Gemini 接口拉取模型列表。")
+        base_url = str(
+            env.get("GOOGLE_GEMINI_BASE_URL") or "https://generativelanguage.googleapis.com"
+        ).strip().rstrip("/")
+        query = urllib.parse.urlencode({"key": api_key})
+        url = (
+            f"{base_url}/models?{query}"
+            if base_url.endswith(("/v1", "/v1beta"))
+            else f"{base_url}/v1beta/models?{query}"
+        )
+        timeout = float(request.get("timeout_seconds") or 15)
+        http_request = urllib.request.Request(url, headers={"Accept": "application/json"}, method="GET")
+        try:
+            with urllib.request.urlopen(http_request, timeout=timeout) as response:
+                payload = json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as error:
+            raise RuntimeError(f"拉取 Gemini 模型列表失败（HTTP {error.code}）。") from error
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as error:
+            raise RuntimeError(f"拉取 Gemini 模型列表失败：{error}") from error
+        items = payload.get("models") if isinstance(payload, dict) else payload
+        if not isinstance(items, list):
+            return []
+        models: list[str] = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            methods = item.get("supportedGenerationMethods")
+            if isinstance(methods, list) and "generateContent" not in methods:
+                continue
+            name = str(item.get("name") or item.get("id") or "").strip()
+            if name.startswith("models/"):
+                name = name[len("models/"):]
+            if name:
+                models.append(name)
+        return list(dict.fromkeys(models))
+
+    def build_command(self, request: dict[str, Any]) -> dict[str, Any]:
+        prompt = str(request.get("prompt") or "")
+        executable = str(request.get("executable") or "").strip() or DEFAULT_EXECUTABLE
+        model = _validate_identifier(str(request.get("model") or "").strip(), "模型名称")
+        session_id = _validate_identifier(str(request.get("native_session_id") or "").strip(), "会话 ID")
+        extra_args = _string_list(request.get("extra_args"), "extra_args")
+        options = request.get("options") or {}
+        if not isinstance(options, dict):
+            raise ValueError("options 必须是对象。")
+
+        mode = _select_option(options, "mode", MODE_CHOICES, "执行模式")
+        effort = _select_option(options, "effort", EFFORT_CHOICES, "推理强度")
+        model_provider = _select_option(options, "model_provider", MODEL_PROVIDER_CHOICES, "模型提供方")
+        skip_permissions = _bool_option(options.get("skip_permissions"), "skip_permissions")
+        sandbox = _bool_option(options.get("sandbox"), "sandbox")
+        disable_slash_commands = _bool_option(options.get("disable_slash_commands"), "disable_slash_commands")
+
+        if request.get("mcp_servers"):
+            raise ValueError(f"{DISPLAY_NAME} 暂不支持按次动态挂载 MCP 服务。")
+
+        argv = [executable, "--input-format", "stream-json", "--output-format", "stream-json"]
+        if model:
+            argv += ["--model", model]
+        if effort != OPTION_DEFAULT:
+            argv += ["--effort", effort]
+        if session_id:
+            argv += ["--conversation", session_id]
+        if mode != OPTION_DEFAULT:
+            argv += ["--mode", mode]
+        if skip_permissions:
+            argv.append(SKIP_PERMISSIONS_FLAG)
+        if sandbox:
+            argv.append("--sandbox")
+        if disable_slash_commands:
+            argv.append("--disable-slash-commands")
+        if model_provider == "gemini":
+            argv += ["--settings", json.dumps({"modelProvider": "gemini"}, separators=(",", ":"))]
+        argv += extra_args
+
+        stdin_payload = json.dumps({"event": "user", "message": {"content": prompt}}, ensure_ascii=False) + "\n"
+        return {"argv": argv, "stdin": stdin_payload}
+
+    def parse_stdout_line(self, line: str, state: dict[str, Any]) -> list[dict[str, Any]]:
+        try:
+            text = str(line or "").strip()
+            if not text:
+                return []
+            payload = json.loads(text)
+        except (TypeError, ValueError):
+            return []
+        if not isinstance(payload, dict):
+            return []
+        try:
+            return self._dispatch(payload, state)
+        except Exception:
+            return []
+
+    def finalize(self, return_code: int, stderr_text: str, state: dict[str, Any]) -> list[dict[str, Any]]:
+        if return_code == 0 or state.get("error_emitted"):
+            return []
+        message = _tail(stderr_text) or f"{DISPLAY_NAME} 进程异常退出（退出码 {return_code}）。"
+        state["error_emitted"] = True
+        return [{"type": "error", "message": message}]
+
+    def _dispatch(self, payload: dict[str, Any], state: dict[str, Any]) -> list[dict[str, Any]]:
+        event_name = payload.get("event")
+        if event_name == "init":
+            return self._session_event(payload.get("conversation_id"), state)
+        if event_name == "step_update":
+            return self._handle_step_update(payload.get("step_update"), state)
+        if event_name == "result":
+            return self._handle_result(payload.get("result"), state)
+        return []
+
+    @staticmethod
+    def _session_event(conversation_id: Any, state: dict[str, Any]) -> list[dict[str, Any]]:
+        value = str(conversation_id or "").strip()
+        if not value or state.get("session_id"):
+            return []
+        state["session_id"] = value
+        return [{"type": "session", "native_session_id": value}]
+
+    @staticmethod
+    def _error_event(message: str, state: dict[str, Any]) -> list[dict[str, Any]]:
+        emitted = state.setdefault("emitted_errors", [])
+        if message in emitted:
+            return []
+        emitted.append(message)
+        state["error_emitted"] = True
+        return [{"type": "error", "message": message}]
+
+    @staticmethod
+    def _emit_chunk(text: str, step_index: Any, state: dict[str, Any], *, thinking: bool) -> dict[str, Any]:
+        prefix = "thought" if thinking else "text"
+        last_step = state.get(f"last_{prefix}_step")
+        separate = bool(state.get(f"{prefix}_emitted")) and (
+            bool(state.get(f"tool_since_{prefix}"))
+            or (step_index is not None and last_step is not None and step_index != last_step)
+        )
+        state[f"{prefix}_emitted"] = True
+        state[f"tool_since_{prefix}"] = False
+        if step_index is not None:
+            state[f"last_{prefix}_step"] = step_index
+        if separate:
+            text = "\n\n" + text
+        return {"type": "thought" if thinking else "delta", "text": text}
+
+    def _handle_step_update(self, step: Any, state: dict[str, Any]) -> list[dict[str, Any]]:
+        if not isinstance(step, dict):
+            return []
+        events = self._session_event(step.get("conversation_id"), state)
+        step_type = str(step.get("step_type") or "")
+        step_index = step.get("step_index")
+        if step_type == "agent_response":
+            thought_delta = step.get("thinking_delta")
+            if not isinstance(thought_delta, str) or not thought_delta:
+                thought_delta = step.get("thought_delta")
+            if isinstance(thought_delta, str) and thought_delta:
+                events.append(self._emit_chunk(thought_delta, step_index, state, thinking=True))
+            text_delta = step.get("text_delta")
+            if isinstance(text_delta, str) and text_delta:
+                events.append(self._emit_chunk(text_delta, step_index, state, thinking=False))
+            return events
+        if step_type == "tool" or isinstance(step.get("tool_info"), dict):
+            return events + self._handle_tool_step(step, state)
+        if isinstance(step.get("subagent_info"), dict):
+            return events + self._handle_subagent_step(step, state)
+        return events
+
+    def _handle_tool_step(self, step: dict[str, Any], state: dict[str, Any]) -> list[dict[str, Any]]:
+        tool_info = step.get("tool_info") if isinstance(step.get("tool_info"), dict) else {}
+        step_index = step.get("step_index")
+        tool_id = str(
+            tool_info.get("id")
+            or tool_info.get("call_id")
+            or (f"step-{step_index}" if step_index is not None else "")
+        ).strip()
+        if not tool_id:
+            return []
+        state["tool_since_text"] = True
+        state["tool_since_thought"] = True
+        tool_name = str(tool_info.get("name") or step.get("tool_name") or "tool").strip() or "tool"
+        parameters = tool_info.get("parameters")
+        events: list[dict[str, Any]] = []
+        started = state.setdefault("started_tool_ids", [])
+        if tool_id not in started:
+            started.append(tool_id)
+            events.append(
+                {
+                    "type": "tool_call",
+                    "id": tool_id,
+                    "name": tool_name,
+                    "input": parameters if parameters is not None else {},
+                }
+            )
+        step_state = str(step.get("state") or "").upper()
+        has_result = step_state == "DONE" or "output" in tool_info or tool_info.get("error") is not None
+        finished = state.setdefault("finished_tool_ids", [])
+        if has_result and tool_id not in finished:
+            finished.append(tool_id)
+            output_text = _stringify(tool_info.get("output"))
+            error_info = tool_info.get("error")
+            is_error = error_info is not None
+            if isinstance(error_info, dict):
+                error_type = str(error_info.get("type") or "").strip()
+                error_message = str(error_info.get("message") or "").strip()
+                detail = f"{error_type}: {error_message}" if error_type and error_message else (error_message or error_type)
+                if detail and detail not in output_text:
+                    output_text = f"{output_text}\n{detail}" if output_text else detail
+            elif error_info is not None:
+                detail = _stringify(error_info)
+                if detail and detail not in output_text:
+                    output_text = f"{output_text}\n{detail}" if output_text else detail
+            events.append(
+                {
+                    "type": "tool_result",
+                    "id": tool_id,
+                    "output": output_text,
+                    "is_error": is_error,
+                }
+            )
+        return events
+
+    def _handle_subagent_step(self, step: dict[str, Any], state: dict[str, Any]) -> list[dict[str, Any]]:
+        subagent_info = step.get("subagent_info")
+        if not isinstance(subagent_info, dict):
+            return []
+        step_index = step.get("step_index")
+        tool_id = f"subagent-{step_index}" if step_index is not None else ""
+        if not tool_id:
+            return []
+        state["tool_since_text"] = True
+        state["tool_since_thought"] = True
+        events: list[dict[str, Any]] = []
+        started = state.setdefault("started_tool_ids", [])
+        if tool_id not in started:
+            started.append(tool_id)
+            events.append(
+                {
+                    "type": "tool_call",
+                    "id": tool_id,
+                    "name": str(step.get("tool_name") or "subagent"),
+                    "input": subagent_info,
+                }
+            )
+        finished = state.setdefault("finished_tool_ids", [])
+        if str(step.get("state") or "").upper() == "DONE" and tool_id not in finished:
+            finished.append(tool_id)
+            events.append(
+                {
+                    "type": "tool_result",
+                    "id": tool_id,
+                    "output": _stringify(subagent_info),
+                    "is_error": False,
+                }
+            )
+        return events
+
+    def _handle_result(self, result_payload: Any, state: dict[str, Any]) -> list[dict[str, Any]]:
+        if not isinstance(result_payload, dict):
+            return []
+        events = self._session_event(result_payload.get("conversation_id"), state)
+        status_text = str(result_payload.get("status") or "").strip().upper()
+        if status_text and status_text != "SUCCESS":
+            error_message = str(result_payload.get("error") or "").strip()
+            if not error_message:
+                error_message = f"{DISPLAY_NAME} 运行未成功结束（status={status_text}）。"
+            events.extend(self._error_event(error_message, state))
+        else:
+            response_text = result_payload.get("response")
+            if isinstance(response_text, str) and response_text:
+                events.append({"type": "message", "text": response_text})
+        usage_event = self._usage_event(result_payload)
+        if usage_event is not None:
+            events.append(usage_event)
+        return events
+
+    @staticmethod
+    def _usage_event(result_payload: dict[str, Any]) -> dict[str, Any] | None:
+        usage = result_payload.get("usage") if isinstance(result_payload.get("usage"), dict) else {}
+        event: dict[str, Any] = {}
+        uncached_input = _int_or_none(usage.get("input_tokens"))
+        cache_read = _int_or_none(usage.get("cache_read_tokens"))
+        output_tokens = _int_or_none(usage.get("output_tokens"))
+        if uncached_input is not None or cache_read is not None:
+            total_input = (uncached_input or 0) + (cache_read or 0)
+            if total_input > 0 or (uncached_input or 0) > 0:
+                event["input_tokens"] = total_input
+        if output_tokens is not None and (output_tokens > 0 or "input_tokens" in event):
+            event["output_tokens"] = output_tokens
+        if cache_read is not None and (cache_read > 0 or "input_tokens" in event):
+            event["cache_read_tokens"] = cache_read
+        duration_seconds = result_payload.get("duration_seconds")
+        if isinstance(duration_seconds, (int, float)) and not isinstance(duration_seconds, bool) and duration_seconds > 0:
+            event["duration_ms"] = int(round(duration_seconds * 1000))
+        if not event:
+            return None
+        return {"type": "usage", **event}

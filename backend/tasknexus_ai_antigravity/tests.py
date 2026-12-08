@@ -1,0 +1,434 @@
+import json
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from .provider import SERVICE_NAME, AntigravityProvider
+
+FIXTURES = Path(__file__).resolve().parent / "fixtures"
+FIRST_SESSION_ID = "9ec58bfd-4d67-4f5e-83a5-9d907e9c6b1f"
+TOOL_SESSION_ID = "edb1c8c1-50ba-4f3f-87eb-412d0e9d47c3"
+BASE_ARGV = ["agy", "--input-format", "stream-json", "--output-format", "stream-json"]
+
+
+def _request(**overrides):
+    request = {
+        "prompt": "只回复 OK",
+        "executable": "agy",
+        "model": "",
+        "native_session_id": "",
+        "extra_args": [],
+        "options": {},
+    }
+    request.update(overrides)
+    return request
+
+
+def _parse_lines(lines, provider=None, state=None):
+    provider = provider or AntigravityProvider()
+    state = state if state is not None else provider.create_parse_state()
+    events = []
+    for line in lines:
+        events.extend(provider.parse_stdout_line(line, state))
+    return events, state
+
+
+def _parse_fixture(name):
+    return _parse_lines((FIXTURES / name).read_text(encoding="utf-8").splitlines())
+
+
+def _events_of(events, event_type):
+    return [event for event in events if event["type"] == event_type]
+
+
+def _joined_text(events, event_type):
+    return "".join(event["text"] for event in _events_of(events, event_type))
+
+
+class MetadataTests(unittest.TestCase):
+    def test_service_name(self):
+        self.assertEqual(SERVICE_NAME, "ai.provider.antigravity")
+
+    def test_metadata_fields(self):
+        metadata = AntigravityProvider().get_metadata()
+        self.assertEqual(metadata["provider"], "antigravity")
+        self.assertEqual(metadata["display_name"], "Antigravity CLI")
+        self.assertEqual(metadata["icon"], "icon-[ri--planet-line]")
+        self.assertEqual(metadata["default_executable"], "agy")
+        self.assertTrue(metadata["supports_native_session"])
+        self.assertTrue(metadata["supports_model_override"])
+        self.assertFalse(metadata["supports_dynamic_mcp"])
+        self.assertIn("gemini-4-neon-high", metadata["suggested_models"])
+        self.assertEqual(metadata["secret_env_keys"], ["GEMINI_API_KEY"])
+        self.assertEqual(
+            {field["key"]: field["type"] for field in metadata["credential_fields"]},
+            {
+                "GEMINI_API_KEY": "secret",
+                "GOOGLE_GEMINI_BASE_URL": "url",
+                "AGY_ADC_AUTH": "select",
+                "GOOGLE_CLOUD_QUOTA_PROJECT": "text",
+                "GOOGLE_CLOUD_LOCATION": "text",
+            },
+        )
+        option_map = {field["key"]: field for field in metadata["option_fields"]}
+        self.assertEqual(
+            set(option_map.keys()),
+            {"mode", "skip_permissions", "effort", "model_provider", "sandbox", "disable_slash_commands"},
+        )
+        self.assertIs(option_map["skip_permissions"]["dangerous"], True)
+        self.assertIs(option_map["skip_permissions"]["default"], False)
+
+    def test_metadata_is_a_copy(self):
+        provider = AntigravityProvider()
+        provider.get_metadata()["option_fields"].clear()
+        self.assertEqual(len(provider.get_metadata()["option_fields"]), 6)
+
+    def test_version_and_list_models_commands(self):
+        provider = AntigravityProvider()
+        self.assertEqual(provider.build_version_command("/usr/local/bin/agy"), ["/usr/local/bin/agy", "--version"])
+        self.assertEqual(provider.build_version_command(""), ["agy", "--version"])
+        self.assertEqual(provider.build_list_models_command("/usr/local/bin/agy"), ["/usr/local/bin/agy", "models"])
+        self.assertEqual(provider.build_list_models_command(""), ["agy", "models"])
+
+
+class BuildCommandTests(unittest.TestCase):
+    def test_first_turn_uses_stream_json_stdin(self):
+        command = AntigravityProvider().build_command(_request())
+        self.assertEqual(command["argv"], BASE_ARGV)
+        self.assertEqual(
+            json.loads(command["stdin"]),
+            {"event": "user", "message": {"content": "只回复 OK"}},
+        )
+        self.assertTrue(command["stdin"].endswith("\n"))
+
+    def test_prompt_never_in_argv(self):
+        command = AntigravityProvider().build_command(_request(prompt="--dangerously-skip-permissions 不是参数"))
+        self.assertNotIn("--dangerously-skip-permissions", command["argv"])
+        self.assertEqual(
+            json.loads(command["stdin"])["message"]["content"],
+            "--dangerously-skip-permissions 不是参数",
+        )
+
+    def test_all_options_and_extra_args_order(self):
+        command = AntigravityProvider().build_command(
+            _request(
+                executable="/usr/local/bin/agy",
+                model="gemini-4-neon-high",
+                native_session_id=FIRST_SESSION_ID,
+                extra_args=["--add-dir", "/data/workspaces/extra"],
+                options={
+                    "mode": "accept-edits",
+                    "effort": "xhigh",
+                    "skip_permissions": True,
+                    "sandbox": "true",
+                    "disable_slash_commands": 1,
+                    "model_provider": "gemini",
+                },
+            )
+        )
+        self.assertEqual(
+            command["argv"],
+            [
+                "/usr/local/bin/agy",
+                "--input-format",
+                "stream-json",
+                "--output-format",
+                "stream-json",
+                "--model",
+                "gemini-4-neon-high",
+                "--effort",
+                "xhigh",
+                "--conversation",
+                FIRST_SESSION_ID,
+                "--mode",
+                "accept-edits",
+                "--dangerously-skip-permissions",
+                "--sandbox",
+                "--disable-slash-commands",
+                "--settings",
+                '{"modelProvider":"gemini"}',
+                "--add-dir",
+                "/data/workspaces/extra",
+            ],
+        )
+
+    def test_default_options_are_omitted(self):
+        command = AntigravityProvider().build_command(
+            _request(
+                options={
+                    "mode": "default",
+                    "effort": "default",
+                    "model_provider": "default",
+                    "skip_permissions": "false",
+                    "sandbox": 0,
+                    "disable_slash_commands": None,
+                }
+            )
+        )
+        self.assertEqual(command["argv"], BASE_ARGV)
+
+    def test_dynamic_mcp_rejected(self):
+        with self.assertRaises(ValueError):
+            AntigravityProvider().build_command(
+                _request(mcp_servers=[{"name": "kb", "transport": "http", "url": "http://localhost/mcp"}])
+            )
+
+    def test_invalid_inputs_rejected(self):
+        provider = AntigravityProvider()
+        invalid_cases = [
+            {"options": "auto"},
+            {"options": {"mode": "yolo"}},
+            {"options": {"effort": "ultra"}},
+            {"options": {"model_provider": "openai"}},
+            {"options": {"skip_permissions": "maybe"}},
+            {"options": {"sandbox": 2}},
+            {"options": {"disable_slash_commands": []}},
+            {"extra_args": "--sandbox"},
+            {"model": "--dangerously-skip-permissions"},
+            {"model": "gemini-4\n--sandbox"},
+            {"native_session_id": "-1"},
+            {"native_session_id": "abc def"},
+        ]
+        for overrides in invalid_cases:
+            with self.assertRaises(ValueError, msg=repr(overrides)):
+                provider.build_command(_request(**overrides))
+
+
+class ModelDiscoveryTests(unittest.TestCase):
+    def test_parse_models_output_from_fixture(self):
+        stdout = (FIXTURES / "models_output.txt").read_text(encoding="utf-8")
+        models = AntigravityProvider().parse_models_output(stdout)
+        self.assertEqual(
+            models,
+            [
+                "gemini-4-neon-high",
+                "gemini-4-neon-xhigh",
+                "gemini-4-carbon-high",
+                "gemini-4-hydrogen-high",
+                "claude-opus-5-5-high",
+                "claude-sonnet-5-5-high",
+            ],
+        )
+
+    def test_parse_models_output_strips_ansi_and_deduplicates(self):
+        stdout = "\x1b[32mgemini-4-neon-high\x1b[0m\tGemini 4 Neon\ngemini-4-neon-high   Duplicate\n"
+        self.assertEqual(AntigravityProvider().parse_models_output(stdout), ["gemini-4-neon-high"])
+
+    def test_list_models_returns_empty_for_default_provider(self):
+        models = AntigravityProvider().list_models({"env": {"GEMINI_API_KEY": "secret"}, "options": {}})
+        self.assertEqual(models, [])
+
+    def test_list_models_requires_api_key_when_gemini_provider_selected(self):
+        with self.assertRaises(ValueError):
+            AntigravityProvider().list_models({"env": {}, "options": {"model_provider": "gemini"}})
+
+    def test_list_models_queries_gemini_endpoint_when_enabled(self):
+        body = json.dumps(
+            {
+                "models": [
+                    {"name": "models/gemini-2.5-pro", "supportedGenerationMethods": ["generateContent"]},
+                    {"name": "models/text-embedding-004", "supportedGenerationMethods": ["embedContent"]},
+                    {"name": "models/gemini-2.5-flash", "supportedGenerationMethods": ["generateContent"]},
+                ]
+            }
+        ).encode("utf-8")
+
+        class _FakeResponse:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc_val, exc_tb):
+                return False
+
+            def read(self):
+                return body
+
+        with mock.patch("urllib.request.urlopen", return_value=_FakeResponse()) as mocked_open:
+            models = AntigravityProvider().list_models(
+                {
+                    "env": {
+                        "GEMINI_API_KEY": "test-key",
+                        "GOOGLE_GEMINI_BASE_URL": "https://proxy.example.com/",
+                    },
+                    "options": {"model_provider": "gemini"},
+                }
+            )
+        self.assertEqual(models, ["gemini-2.5-pro", "gemini-2.5-flash"])
+        called_request = mocked_open.call_args[0][0]
+        self.assertEqual(called_request.full_url, "https://proxy.example.com/v1beta/models?key=test-key")
+
+
+class ParseEventTests(unittest.TestCase):
+    def test_first_turn_fixture(self):
+        events, state = _parse_fixture("doc_first_turn.jsonl")
+        self.assertEqual(_events_of(events, "session"), [{"type": "session", "native_session_id": FIRST_SESSION_ID}])
+        self.assertEqual(state["session_id"], FIRST_SESSION_ID)
+        self.assertEqual(_joined_text(events, "delta"), "apple\n")
+        self.assertEqual(_events_of(events, "message"), [{"type": "message", "text": "apple\n"}])
+        self.assertEqual(
+            _events_of(events, "usage"),
+            [
+                {
+                    "type": "usage",
+                    "input_tokens": 30384,
+                    "output_tokens": 4,
+                    "cache_read_tokens": 0,
+                    "duration_ms": 1428,
+                }
+            ],
+        )
+
+    def test_resume_fixture_totals_cached_and_uncached_input(self):
+        events, _ = _parse_fixture("doc_resume.jsonl")
+        self.assertEqual(_events_of(events, "session"), [{"type": "session", "native_session_id": FIRST_SESSION_ID}])
+        self.assertEqual(_joined_text(events, "delta"), "apple\n")
+        self.assertEqual(
+            _events_of(events, "usage"),
+            [
+                {
+                    "type": "usage",
+                    "input_tokens": 30492,
+                    "output_tokens": 4,
+                    "cache_read_tokens": 30214,
+                    "duration_ms": 950,
+                }
+            ],
+        )
+
+    def test_tool_call_fixture_and_segment_separator(self):
+        events, _ = _parse_fixture("doc_tool_call.jsonl")
+        self.assertEqual(_events_of(events, "session"), [{"type": "session", "native_session_id": TOOL_SESSION_ID}])
+        self.assertEqual(_joined_text(events, "delta"), "正在执行命令。\n\n输出为 hello_headless_demo。")
+        self.assertEqual(
+            _events_of(events, "tool_call"),
+            [
+                {
+                    "type": "tool_call",
+                    "id": "step-4",
+                    "name": "run_command",
+                    "input": {"CommandLine": "echo hello_headless_demo"},
+                }
+            ],
+        )
+        self.assertEqual(
+            _events_of(events, "tool_result"),
+            [
+                {
+                    "type": "tool_result",
+                    "id": "step-4",
+                    "output": "hello_headless_demo\r\n",
+                    "is_error": False,
+                }
+            ],
+        )
+        self.assertEqual(
+            _events_of(events, "usage"),
+            [
+                {
+                    "type": "usage",
+                    "input_tokens": 18531,
+                    "output_tokens": 589,
+                    "cache_read_tokens": 8113,
+                    "duration_ms": 6880,
+                }
+            ],
+        )
+
+    def test_active_then_done_tool_deduplicated_and_error_captured(self):
+        lines = [
+            json.dumps(
+                {
+                    "event": "step_update",
+                    "step_update": {
+                        "conversation_id": "conv-1",
+                        "step_index": 1,
+                        "state": "ACTIVE",
+                        "step_type": "tool",
+                        "tool_name": "run_command",
+                        "tool_info": {"name": "run_command", "parameters": {"CommandLine": "false"}},
+                    },
+                }
+            ),
+            json.dumps(
+                {
+                    "event": "step_update",
+                    "step_update": {
+                        "conversation_id": "conv-1",
+                        "step_index": 1,
+                        "state": "DONE",
+                        "step_type": "tool",
+                        "tool_name": "run_command",
+                        "tool_info": {
+                            "name": "run_command",
+                            "parameters": {"CommandLine": "false"},
+                            "output": "",
+                            "error": {"type": "permission_denied", "message": "需要确认"},
+                        },
+                    },
+                }
+            ),
+        ]
+        events, _ = _parse_lines(lines)
+        self.assertEqual(len(_events_of(events, "tool_call")), 1)
+        self.assertEqual(
+            _events_of(events, "tool_result"),
+            [{"type": "tool_result", "id": "step-1", "output": "permission_denied: 需要确认", "is_error": True}],
+        )
+
+    def test_thinking_delta_and_subagent_step(self):
+        lines = [
+            json.dumps(
+                {
+                    "event": "step_update",
+                    "step_update": {
+                        "step_index": 1,
+                        "state": "ACTIVE",
+                        "step_type": "agent_response",
+                        "thinking_delta": "先分析一下",
+                    },
+                }
+            ),
+            json.dumps(
+                {
+                    "event": "step_update",
+                    "step_update": {
+                        "step_index": 2,
+                        "state": "DONE",
+                        "step_type": "subagent",
+                        "subagent_info": {"subagents": [{"type_name": "research", "role": "Explorer"}]},
+                    },
+                }
+            ),
+        ]
+        events, _ = _parse_lines(lines)
+        self.assertEqual(_events_of(events, "thought"), [{"type": "thought", "text": "先分析一下"}])
+        self.assertEqual(len(_events_of(events, "tool_call")), 1)
+        self.assertEqual(len(_events_of(events, "tool_result")), 1)
+
+    def test_invalid_model_error_fixture_and_finalize_dedup(self):
+        provider = AntigravityProvider()
+        events, state = _parse_fixture("invalid_model_error.jsonl")
+        error_events = _events_of(events, "error")
+        self.assertEqual(len(error_events), 1)
+        self.assertIn("__probe_invalid__", error_events[0]["message"])
+        self.assertEqual(provider.finalize(1, "ignored stderr", state), [])
+
+    def test_finalize_uses_stderr_on_nonzero_exit(self):
+        provider = AntigravityProvider()
+        state = provider.create_parse_state()
+        stderr = (FIXTURES / "missing_api_key.stderr.txt").read_text(encoding="utf-8")
+        events = provider.finalize(1, stderr, state)
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["type"], "error")
+        self.assertIn("GEMINI_API_KEY", events[0]["message"])
+        self.assertEqual(provider.finalize(0, stderr, provider.create_parse_state()), [])
+
+    def test_invalid_lines_ignored_without_raising(self):
+        provider = AntigravityProvider()
+        state = provider.create_parse_state()
+        for bad_line in ("", "   ", "not json", "[]", "123", '{"event": "unknown"}', '{"event": "step_update", "step_update": 42}'):
+            self.assertEqual(provider.parse_stdout_line(bad_line, state), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

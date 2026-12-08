@@ -1,0 +1,24 @@
+{
+  "id": "ai_antigravity",
+  "name": "AI Agent：Antigravity CLI",
+  "version": "1.0.0",
+  "description": "为 AI 底座插件提供 Google Antigravity CLI（agy）适配：命令构造、stream-json 解析与原生续聊（服务 ai.provider.antigravity）。",
+  "author": "TaskNexus",
+  "homepage": "https://github.com/TaskNexus/tasknexus-plugin-ai-antigravity",
+  "icon": "_assets/icon.svg",
+  "category": "ai",
+  "tags": [
+    "ai",
+    "agent",
+    "antigravity"
+  ],
+  "min_platform_version": "1.0.0",
+  "sdk_version": "^2.7.0",
+  "backend": {
+    "entry": "tasknexus_ai_antigravity.plugin:AiAntigravityPlugin",
+    "app_label": "",
+    "python_path": "backend",
+    "requirements": "backend/requirements.txt"
+  },
+  "icon_dark": "_assets/icon_dark.svg"
+}
