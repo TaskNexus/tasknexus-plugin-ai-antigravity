@@ -453,5 +453,36 @@ class ParseEventTests(unittest.TestCase):
             self.assertEqual(provider.parse_stdout_line(bad_line, state), [])
 
 
+class AuthTests(unittest.TestCase):
+    def test_auth_metadata_and_commands(self):
+        provider = AntigravityProvider()
+        auth = provider.get_metadata()["auth"]
+        self.assertEqual(auth["modes"], ["browser_oauth", "adc", "api_key"])
+        self.assertTrue(auth["browser_login"]["supported"])
+        self.assertEqual(auth["browser_login"]["flow"], "browser_code")
+        self.assertEqual(
+            provider.build_auth_login_command("agy"),
+            {"argv": ["agy", "login", "--no-browser"], "use_pty": True, "flow": "browser_code"},
+        )
+        self.assertEqual(provider.build_auth_status_command("agy"), ["agy", "login", "--status"])
+        self.assertEqual(provider.build_auth_logout_command("agy"), ["agy", "logout"])
+
+    def test_parse_auth_output_and_status(self):
+        provider = AntigravityProvider()
+        parsed = provider.parse_auth_output(
+            "Open this URL in your browser:\nhttps://accounts.google.com/o/oauth2/auth?client_id=abc\nEnter authorization code: "
+        )
+        self.assertEqual(parsed["auth_url"], "https://accounts.google.com/o/oauth2/auth?client_id=abc")
+        self.assertTrue(parsed["needs_input"])
+        legacy = provider.parse_auth_output('Error: unexpected argument "login".')
+        self.assertIn("版本过旧", legacy["hint"])
+        status_ok = provider.parse_auth_status(0, "Signed in as user@gmail.com", "")
+        self.assertTrue(status_ok["logged_in"])
+        self.assertEqual(status_ok["account"], "user@gmail.com")
+        status_legacy = provider.parse_auth_status(2, "", 'Error: unexpected argument "login".')
+        self.assertFalse(status_legacy["logged_in"])
+        self.assertIn("版本过旧", status_legacy["error"])
+
+
 if __name__ == "__main__":
     unittest.main()

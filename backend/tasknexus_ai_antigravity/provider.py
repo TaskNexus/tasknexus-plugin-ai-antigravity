@@ -24,6 +24,8 @@ _TRUE_STRINGS = ("1", "true", "yes", "on")
 _FALSE_STRINGS = ("", "0", "false", "no", "off")
 _IDENTIFIER_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
 _ANSI_PATTERN = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]")
+_HTTPS_URL_PATTERN = re.compile(r"https://[^\s<>\"'`\x00-\x1f]+")
+_EMAIL_PATTERN = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 
 _METADATA: dict[str, Any] = {
     "provider": PROVIDER_KEY,
@@ -87,6 +89,20 @@ _METADATA: dict[str, Any] = {
         },
     ],
     "secret_env_keys": ["GEMINI_API_KEY"],
+    "auth": {
+        "modes": ["browser_oauth", "adc", "api_key"],
+        "default_mode": "browser_oauth",
+        "browser_login": {
+            "supported": True,
+            "flow": "browser_code",
+            "label": "Google 账号浏览器登录",
+            "description": "在 Runner 容器中运行 agy login --no-browser，打开授权链接登录后将浏览器返回的授权码粘贴回填。",
+            "input_placeholder": "粘贴浏览器返回的授权码（Authorization Code）",
+            "supports_status": True,
+            "supports_logout": True,
+            "options": [],
+        },
+    },
     "option_fields": [
         {
             "key": "mode",
@@ -263,6 +279,78 @@ class AntigravityProvider:
 
     def build_version_command(self, executable: str) -> list[str]:
         return [str(executable or DEFAULT_EXECUTABLE), "--version"]
+
+    def build_auth_login_command(self, executable: str, login_options: dict[str, Any] | None = None) -> dict[str, Any]:
+        return {
+            "argv": [str(executable or DEFAULT_EXECUTABLE), "login", "--no-browser"],
+            "use_pty": True,
+            "flow": "browser_code",
+        }
+
+    def parse_auth_output(self, output: str) -> dict[str, Any]:
+        cleaned = _ANSI_PATTERN.sub("", str(output or ""))
+        if 'unexpected argument "login"' in cleaned:
+            return {
+                "auth_url": "",
+                "user_code": "",
+                "needs_input": False,
+                "input_prompt": "",
+                "hint": "当前 Runner 中的 Antigravity CLI 版本过旧，不支持 agy login 子命令，请重建并升级 Runner 镜像中的 agy 版本。",
+            }
+        auth_url = ""
+        for match in _HTTPS_URL_PATTERN.finditer(cleaned):
+            url = match.group(0).rstrip(".,;:!?)]}'\"")
+            if "accounts.google.com" in url or "antigravity.google" in url or not auth_url:
+                auth_url = url
+                if "accounts.google.com" in url:
+                    break
+        lowered = cleaned.lower()
+        needs_input = any(
+            token in lowered
+            for token in ("authorization code", "enter code", "paste", "verification code", "enter the code")
+        ) or bool(auth_url)
+        return {
+            "auth_url": auth_url,
+            "user_code": "",
+            "needs_input": needs_input,
+            "input_prompt": "完成 Google 浏览器授权后，将页面显示的授权码粘贴到下方并提交。",
+            "hint": "",
+        }
+
+    def build_auth_status_command(self, executable: str) -> list[str]:
+        return [str(executable or DEFAULT_EXECUTABLE), "login", "--status"]
+
+    def parse_auth_status(self, return_code: int, stdout: str, stderr: str) -> dict[str, Any]:
+        combined = _ANSI_PATTERN.sub("", f"{stdout or ''}\n{stderr or ''}").strip()
+        if 'unexpected argument "login"' in combined:
+            return {
+                "logged_in": False,
+                "auth_method": "unknown",
+                "account": "",
+                "detail": "",
+                "error": "当前 Runner 中的 Antigravity CLI 版本过旧，不支持 agy login --status，请升级 Runner 镜像中的 agy 版本。",
+            }
+        email_match = _EMAIL_PATTERN.search(combined)
+        account = email_match.group(0) if email_match else ""
+        if return_code == 0:
+            auth_method = "adc" if "adc" in combined.lower() else "browser_oauth"
+            return {
+                "logged_in": True,
+                "auth_method": auth_method,
+                "account": account,
+                "detail": combined[:300],
+                "error": "",
+            }
+        return {
+            "logged_in": False,
+            "auth_method": "none",
+            "account": "",
+            "detail": combined[:300],
+            "error": "",
+        }
+
+    def build_auth_logout_command(self, executable: str) -> list[str]:
+        return [str(executable or DEFAULT_EXECUTABLE), "logout"]
 
     def build_list_models_command(self, executable: str) -> list[str]:
         return [str(executable or DEFAULT_EXECUTABLE), "models"]
