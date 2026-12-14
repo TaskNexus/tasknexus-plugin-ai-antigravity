@@ -77,6 +77,29 @@ class MetadataTests(unittest.TestCase):
         )
         self.assertIs(option_map["skip_permissions"]["dangerous"], True)
         self.assertIs(option_map["skip_permissions"]["default"], False)
+        self.assertEqual(option_map["model_provider"]["scope"], "agent")
+        for key in ("mode", "skip_permissions", "effort", "sandbox", "disable_slash_commands"):
+            self.assertEqual(option_map[key]["scope"], "runtime")
+        self.assertEqual(
+            metadata["supported_presets"],
+            {
+                "execution_mode": ["read_only", "workspace_edit", "auto"],
+                "reasoning_effort": ["low", "medium", "high", "max"],
+            },
+        )
+        provider = AntigravityProvider()
+        self.assertEqual(
+            provider.resolve_presets({"execution_mode": "read_only", "reasoning_effort": "high"}),
+            {"mode": "plan", "skip_permissions": False, "effort": "high"},
+        )
+        self.assertEqual(
+            provider.resolve_presets({"execution_mode": "workspace_edit"}),
+            {"mode": "accept-edits", "skip_permissions": False},
+        )
+        self.assertEqual(
+            provider.resolve_presets({"execution_mode": "auto", "reasoning_effort": "max"}),
+            {"skip_permissions": True, "effort": "max"},
+        )
 
     def test_metadata_is_a_copy(self):
         provider = AntigravityProvider()

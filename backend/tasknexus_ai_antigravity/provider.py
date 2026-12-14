@@ -34,6 +34,10 @@ _METADATA: dict[str, Any] = {
     "supports_native_session": True,
     "supports_model_override": True,
     "supports_dynamic_mcp": False,
+    "supported_presets": {
+        "execution_mode": ["read_only", "workspace_edit", "auto"],
+        "reasoning_effort": ["low", "medium", "high", "max"],
+    },
     "suggested_models": [
         "gemini-4-neon-high",
         "gemini-4-carbon-high",
@@ -88,6 +92,7 @@ _METADATA: dict[str, Any] = {
             "key": "mode",
             "label": "执行模式",
             "type": "select",
+            "scope": "runtime",
             "choices": [
                 {"value": OPTION_DEFAULT, "label": "默认（遵循 CLI 配置）"},
                 {"value": "plan", "label": "plan（先规划再改动）"},
@@ -102,6 +107,7 @@ _METADATA: dict[str, Any] = {
             "key": "skip_permissions",
             "label": "跳过所有权限确认",
             "type": "bool",
+            "scope": "runtime",
             "default": False,
             "dangerous": True,
             "description": "对应 --dangerously-skip-permissions：自动批准包括命令执行与写文件在内的所有工具调用，只应在隔离的 Runner 中使用。",
@@ -110,6 +116,7 @@ _METADATA: dict[str, Any] = {
             "key": "effort",
             "label": "推理强度",
             "type": "select",
+            "scope": "runtime",
             "choices": [
                 {"value": OPTION_DEFAULT, "label": "默认"},
                 {"value": "low", "label": "low"},
@@ -126,6 +133,7 @@ _METADATA: dict[str, Any] = {
             "key": "model_provider",
             "label": "模型提供方",
             "type": "select",
+            "scope": "agent",
             "choices": [
                 {"value": OPTION_DEFAULT, "label": "默认（Antigravity 账号 / ADC）"},
                 {"value": "gemini", "label": "Gemini API Key 直连（--settings modelProvider=gemini）"},
@@ -138,6 +146,7 @@ _METADATA: dict[str, Any] = {
             "key": "sandbox",
             "label": "启用终端沙箱",
             "type": "bool",
+            "scope": "runtime",
             "default": False,
             "dangerous": False,
             "description": "对应 --sandbox，限制 Agent 启动的本地命令在操作系统沙箱内运行。",
@@ -146,6 +155,7 @@ _METADATA: dict[str, Any] = {
             "key": "disable_slash_commands",
             "label": "禁用斜杠命令展开",
             "type": "bool",
+            "scope": "runtime",
             "default": False,
             "dangerous": False,
             "description": "对应 --disable-slash-commands，避免以 / 开头的提示词被解析为 CLI 斜杠命令或 Skill。",
@@ -219,6 +229,22 @@ def _stringify(value: Any) -> str:
 class AntigravityProvider:
     def get_metadata(self) -> dict[str, Any]:
         return copy.deepcopy(_METADATA)
+
+    def resolve_presets(self, presets: dict[str, Any]) -> dict[str, Any]:
+        resolved: dict[str, Any] = {}
+        execution_mode = str(presets.get("execution_mode") or "").strip()
+        if execution_mode == "read_only":
+            resolved["mode"] = "plan"
+            resolved["skip_permissions"] = False
+        elif execution_mode == "workspace_edit":
+            resolved["mode"] = "accept-edits"
+            resolved["skip_permissions"] = False
+        elif execution_mode == "auto":
+            resolved["skip_permissions"] = True
+        reasoning_effort = str(presets.get("reasoning_effort") or "").strip()
+        if reasoning_effort in ("low", "medium", "high", "max"):
+            resolved["effort"] = reasoning_effort
+        return resolved
 
     def create_parse_state(self) -> dict[str, Any]:
         return {
