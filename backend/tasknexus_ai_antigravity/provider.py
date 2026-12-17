@@ -25,6 +25,7 @@ SKIP_PERMISSIONS_FLAG = "--dangerously-skip-permissions"
 _TRUE_STRINGS = ("1", "true", "yes", "on")
 _FALSE_STRINGS = ("", "0", "false", "no", "off")
 _IDENTIFIER_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
+_COMMAND_PREFIX_PATTERN = re.compile(r"^[A-Za-z0-9._/@:+-]+(?: [A-Za-z0-9._/@:+-]+)*$")
 _ANSI_PATTERN = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]")
 _HTTPS_URL_PATTERN = re.compile(r"https://[^\s<>\"'`\x00-\x1f]+")
 _EMAIL_PATTERN = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
@@ -170,6 +171,15 @@ _METADATA: dict[str, Any] = {
             "description": "对应 --sandbox，限制 Agent 启动的本地命令在操作系统沙箱内运行。",
         },
         {
+            "key": "allowed_commands",
+            "label": "允许命令白名单",
+            "type": "string",
+            "scope": "runtime",
+            "default": "",
+            "dangerous": False,
+            "description": "逗号分隔的允许命令前缀（如 python3,rg,grep,git log），通过 --settings permissions.allow 放行；禁止通配符 *，建议配合「启用终端沙箱」使用。",
+        },
+        {
             "key": "disable_slash_commands",
             "label": "禁用斜杠命令展开",
             "type": "bool",
@@ -224,6 +234,27 @@ def _validate_identifier(value: str, label: str) -> str:
     if value and not _IDENTIFIER_PATTERN.match(value):
         raise ValueError(f"不合法的 Antigravity {label}：{value}")
     return value
+
+
+def _parse_allowed_commands(value: Any) -> list[str]:
+    if value in (None, ""):
+        return []
+    if isinstance(value, str):
+        raw_items = value.split(",")
+    elif isinstance(value, (list, tuple)):
+        raw_items = [str(item) for item in value]
+    else:
+        raise ValueError("allowed_commands 必须是逗号分隔字符串或字符串列表。")
+    commands: list[str] = []
+    for raw_item in raw_items:
+        cleaned = " ".join(str(raw_item or "").strip().split())
+        if not cleaned:
+            continue
+        if not _COMMAND_PREFIX_PATTERN.match(cleaned):
+            raise ValueError(f"不合法的允许命令前缀（禁止通配符或特殊字符）：{cleaned}")
+        if cleaned not in commands:
+            commands.append(cleaned)
+    return commands
 
 
 def _int_or_none(value: Any) -> int | None:
@@ -435,13 +466,15 @@ class AntigravityProvider:
         skip_permissions = _bool_option(options.get("skip_permissions"), "skip_permissions")
         sandbox = _bool_option(options.get("sandbox"), "sandbox")
         disable_slash_commands = _bool_option(options.get("disable_slash_commands"), "disable_slash_commands")
+        allowed_commands = _parse_allowed_commands(options.get("allowed_commands"))
 
         temp_files: list[dict[str, str]] = []
         session_settings: dict[str, Any] = {}
+        allow_rules: list[str] = []
+        deny_rules: list[str] = []
         mcp_servers = request.get("mcp_servers") or []
         if mcp_servers:
             mcp_payload: dict[str, Any] = {}
-            mcp_allow_rules: list[str] = []
             for server in mcp_servers:
                 server_name = str(server["name"])
                 entry: dict[str, Any] = {
@@ -452,9 +485,8 @@ class AntigravityProvider:
                 if headers:
                     entry["headers"] = {str(key): str(value) for key, value in headers.items()}
                 mcp_payload[server_name] = entry
-                mcp_allow_rules.append(f"mcp({DYNAMIC_MCP_PLUGIN_NAME}_{server_name}/*)")
-                mcp_allow_rules.append(f"mcp({server_name}/*)")
-            session_settings["permissions"] = {"allow": mcp_allow_rules}
+                allow_rules.append(f"mcp({DYNAMIC_MCP_PLUGIN_NAME}_{server_name}/*)")
+                allow_rules.append(f"mcp({server_name}/*)")
             temp_files.append(
                 {
                     "rel_path": f"{DYNAMIC_MCP_PLUGIN_DIR}/plugin.json",
@@ -471,6 +503,17 @@ class AntigravityProvider:
                     "scope": "workspace",
                 }
             )
+        for command_prefix in allowed_commands:
+            allow_rules.append(f"command({command_prefix})")
+        if mode == "plan" and not skip_permissions and allowed_commands:
+            deny_rules.append("write_file(*)")
+        if allow_rules or deny_rules:
+            permissions_settings: dict[str, Any] = {}
+            if allow_rules:
+                permissions_settings["allow"] = allow_rules
+            if deny_rules:
+                permissions_settings["deny"] = deny_rules
+            session_settings["permissions"] = permissions_settings
         if model_provider == "gemini":
             session_settings["modelProvider"] = "gemini"
 

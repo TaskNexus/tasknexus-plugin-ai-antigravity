@@ -51,6 +51,7 @@ agy --input-format stream-json --output-format stream-json \
 | `effort` | select | `default` | 对应 `--effort`：`low` / `medium` / `high` / `xhigh` / `max` |
 | `model_provider` | select | `default` | `default`（账号 OAuth / ADC）或 `gemini`（按次传入 `--settings '{"modelProvider":"gemini"}'`） |
 | `sandbox` | bool | `false` | 对应 `--sandbox`，启用终端沙箱 |
+| `allowed_commands` | string | `""` | 逗号分隔的允许命令前缀（如 `python3,rg,grep,git log`），注入 `--settings permissions.allow`（禁止通配符 `*`，`mode=plan` 时同时添加 `permissions.deny: ["write_file(*)"]`） |
 | `disable_slash_commands` | bool | `false` | 对应 `--disable-slash-commands`，禁用 `/` 斜杠命令和 Skill 展开 |
 
 ## 凭证与认证

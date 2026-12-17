@@ -73,12 +73,12 @@ class MetadataTests(unittest.TestCase):
         option_map = {field["key"]: field for field in metadata["option_fields"]}
         self.assertEqual(
             set(option_map.keys()),
-            {"mode", "skip_permissions", "effort", "model_provider", "sandbox", "disable_slash_commands"},
+            {"mode", "skip_permissions", "effort", "model_provider", "sandbox", "allowed_commands", "disable_slash_commands"},
         )
         self.assertIs(option_map["skip_permissions"]["dangerous"], True)
         self.assertIs(option_map["skip_permissions"]["default"], False)
         self.assertEqual(option_map["model_provider"]["scope"], "agent")
-        for key in ("mode", "skip_permissions", "effort", "sandbox", "disable_slash_commands"):
+        for key in ("mode", "skip_permissions", "effort", "sandbox", "allowed_commands", "disable_slash_commands"):
             self.assertEqual(option_map[key]["scope"], "runtime")
         self.assertEqual(
             metadata["supported_presets"],
@@ -104,7 +104,7 @@ class MetadataTests(unittest.TestCase):
     def test_metadata_is_a_copy(self):
         provider = AntigravityProvider()
         provider.get_metadata()["option_fields"].clear()
-        self.assertEqual(len(provider.get_metadata()["option_fields"]), 6)
+        self.assertEqual(len(provider.get_metadata()["option_fields"]), 7)
 
     def test_version_and_list_models_commands(self):
         provider = AntigravityProvider()
@@ -283,6 +283,39 @@ class BuildCommandTests(unittest.TestCase):
                 "modelProvider": "gemini",
             },
         )
+
+    def test_allowed_commands_in_plan_mode_denies_write_and_rejects_wildcards(self):
+        provider = AntigravityProvider()
+        command = provider.build_command(
+            _request(
+                options={
+                    "mode": "plan",
+                    "sandbox": True,
+                    "allowed_commands": "python3, git log, python3, rg",
+                },
+                mcp_servers=[{"name": "tasknexus", "transport": "http", "url": "https://tn.example.com/mcp"}],
+            )
+        )
+        self.assertIn("--sandbox", command["argv"])
+        settings_index = command["argv"].index("--settings")
+        self.assertEqual(
+            json.loads(command["argv"][settings_index + 1]),
+            {
+                "permissions": {
+                    "allow": [
+                        "mcp(__tasknexus_dynamic_mcp___tasknexus/*)",
+                        "mcp(tasknexus/*)",
+                        "command(python3)",
+                        "command(git log)",
+                        "command(rg)",
+                    ],
+                    "deny": ["write_file(*)"],
+                }
+            },
+        )
+        for bad_commands in ("*", "python3 *", "python3;rm", "python3\nid", {"a": 1}):
+            with self.assertRaises(ValueError):
+                provider.build_command(_request(options={"allowed_commands": bad_commands}))
 
     def test_denied_actions_with_empty_response_emits_error(self):
         events, _ = _parse_lines(
