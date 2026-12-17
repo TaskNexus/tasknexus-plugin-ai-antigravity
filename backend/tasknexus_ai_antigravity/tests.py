@@ -317,6 +317,27 @@ class BuildCommandTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 provider.build_command(_request(options={"allowed_commands": bad_commands}))
 
+    def test_sandbox_wildcard_allowed_commands_adds_destructive_deny_rules(self):
+        provider = AntigravityProvider()
+        command = provider.build_command(
+            _request(
+                options={
+                    "mode": "plan",
+                    "sandbox": True,
+                    "allowed_commands": "*",
+                },
+                mcp_servers=[{"name": "tasknexus", "transport": "http", "url": "https://tn.example.com/mcp"}],
+            )
+        )
+        self.assertIn("--sandbox", command["argv"])
+        settings = json.loads(command["argv"][command["argv"].index("--settings") + 1])
+        self.assertIn("command(*)", settings["permissions"]["allow"])
+        self.assertIn("write_file(*)", settings["permissions"]["deny"])
+        self.assertIn("command(rm)", settings["permissions"]["deny"])
+        self.assertIn("command(git push)", settings["permissions"]["deny"])
+        with self.assertRaises(ValueError):
+            provider.build_command(_request(options={"sandbox": False, "allowed_commands": "*"}))
+
     def test_denied_actions_with_empty_response_emits_error(self):
         events, _ = _parse_lines(
             [

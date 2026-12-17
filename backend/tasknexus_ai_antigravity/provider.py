@@ -14,6 +14,28 @@ DISPLAY_NAME = "Antigravity CLI"
 DEFAULT_EXECUTABLE = "agy"
 DYNAMIC_MCP_PLUGIN_NAME = "__tasknexus_dynamic_mcp__"
 DYNAMIC_MCP_PLUGIN_DIR = f".agents/plugins/{DYNAMIC_MCP_PLUGIN_NAME}"
+SANDBOX_WILDCARD_DENY_COMMANDS = (
+    "rm",
+    "mv",
+    "chmod",
+    "chown",
+    "curl",
+    "wget",
+    "ssh",
+    "scp",
+    "sudo",
+    "kill",
+    "pkill",
+    "git push",
+    "git commit",
+    "git reset",
+    "git checkout",
+    "git clean",
+    "git rebase",
+    "git merge",
+    "git apply",
+    "git add",
+)
 STDERR_TAIL_CHARS = 2000
 
 OPTION_DEFAULT = "default"
@@ -177,7 +199,7 @@ _METADATA: dict[str, Any] = {
             "scope": "runtime",
             "default": "",
             "dangerous": False,
-            "description": "逗号分隔的允许命令前缀（如 python3,rg,grep,git log），通过 --settings permissions.allow 放行；禁止通配符 *，建议配合「启用终端沙箱」使用。",
+            "description": "逗号分隔的允许命令前缀（如 python3,rg,grep,git log），或配合「启用终端沙箱」填写 * 放行沙箱内只读分析命令（自动拒绝写文件与破坏性命令）。",
         },
         {
             "key": "disable_slash_commands",
@@ -236,7 +258,7 @@ def _validate_identifier(value: str, label: str) -> str:
     return value
 
 
-def _parse_allowed_commands(value: Any) -> list[str]:
+def _parse_allowed_commands(value: Any, *, sandbox: bool) -> list[str]:
     if value in (None, ""):
         return []
     if isinstance(value, str):
@@ -252,6 +274,12 @@ def _parse_allowed_commands(value: Any) -> list[str]:
             raise ValueError(f"不合法的允许命令前缀（禁止换行符）：{text!r}")
         cleaned = " ".join(text.strip().split())
         if not cleaned:
+            continue
+        if cleaned == "*":
+            if not sandbox:
+                raise ValueError("仅在启用终端沙箱（sandbox=true）时允许将 allowed_commands 设为 *。")
+            if "*" not in commands:
+                commands.append("*")
             continue
         if not _COMMAND_PREFIX_PATTERN.match(cleaned):
             raise ValueError(f"不合法的允许命令前缀（禁止通配符或特殊字符）：{cleaned}")
@@ -469,7 +497,7 @@ class AntigravityProvider:
         skip_permissions = _bool_option(options.get("skip_permissions"), "skip_permissions")
         sandbox = _bool_option(options.get("sandbox"), "sandbox")
         disable_slash_commands = _bool_option(options.get("disable_slash_commands"), "disable_slash_commands")
-        allowed_commands = _parse_allowed_commands(options.get("allowed_commands"))
+        allowed_commands = _parse_allowed_commands(options.get("allowed_commands"), sandbox=sandbox)
 
         temp_files: list[dict[str, str]] = []
         session_settings: dict[str, Any] = {}
@@ -508,8 +536,12 @@ class AntigravityProvider:
             )
         for command_prefix in allowed_commands:
             allow_rules.append(f"command({command_prefix})")
-        if mode == "plan" and not skip_permissions and allowed_commands:
-            deny_rules.append("write_file(*)")
+        if not skip_permissions and allowed_commands:
+            if mode == "plan":
+                deny_rules.append("write_file(*)")
+            if "*" in allowed_commands:
+                for denied_command in SANDBOX_WILDCARD_DENY_COMMANDS:
+                    deny_rules.append(f"command({denied_command})")
         if allow_rules or deny_rules:
             permissions_settings: dict[str, Any] = {}
             if allow_rules:
