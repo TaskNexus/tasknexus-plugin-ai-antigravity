@@ -247,7 +247,10 @@ def _parse_allowed_commands(value: Any) -> list[str]:
         raise ValueError("allowed_commands 必须是逗号分隔字符串或字符串列表。")
     commands: list[str] = []
     for raw_item in raw_items:
-        cleaned = " ".join(str(raw_item or "").strip().split())
+        text = str(raw_item or "")
+        if "\n" in text or "\r" in text:
+            raise ValueError(f"不合法的允许命令前缀（禁止换行符）：{text!r}")
+        cleaned = " ".join(text.strip().split())
         if not cleaned:
             continue
         if not _COMMAND_PREFIX_PATTERN.match(cleaned):
