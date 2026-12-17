@@ -211,7 +211,26 @@ class BuildCommandTests(unittest.TestCase):
                 ]
             )
         )
-        self.assertEqual(command["argv"], BASE_ARGV)
+        self.assertEqual(
+            command["argv"],
+            BASE_ARGV
+            + [
+                "--settings",
+                json.dumps(
+                    {
+                        "permissions": {
+                            "allow": [
+                                "mcp(__tasknexus_dynamic_mcp___tasknexus/*)",
+                                "mcp(tasknexus/*)",
+                                "mcp(__tasknexus_dynamic_mcp___kb/*)",
+                                "mcp(kb/*)",
+                            ]
+                        }
+                    },
+                    separators=(",", ":"),
+                ),
+            ],
+        )
         temp_files = command.get("temp_files") or []
         self.assertEqual(len(temp_files), 2)
         by_path = {item["rel_path"]: item for item in temp_files}
@@ -243,6 +262,47 @@ class BuildCommandTests(unittest.TestCase):
         )
         plain_command = AntigravityProvider().build_command(_request())
         self.assertNotIn("temp_files", plain_command)
+
+    def test_dynamic_mcp_merges_with_gemini_model_provider_settings(self):
+        command = AntigravityProvider().build_command(
+            _request(
+                options={"model_provider": "gemini"},
+                mcp_servers=[{"name": "tasknexus", "transport": "http", "url": "https://tn.example.com/mcp"}],
+            )
+        )
+        settings_index = command["argv"].index("--settings")
+        self.assertEqual(
+            json.loads(command["argv"][settings_index + 1]),
+            {
+                "permissions": {
+                    "allow": [
+                        "mcp(__tasknexus_dynamic_mcp___tasknexus/*)",
+                        "mcp(tasknexus/*)",
+                    ]
+                },
+                "modelProvider": "gemini",
+            },
+        )
+
+    def test_denied_actions_with_empty_response_emits_error(self):
+        events, _ = _parse_lines(
+            [
+                json.dumps(
+                    {
+                        "event": "result",
+                        "result": {
+                            "conversation_id": FIRST_SESSION_ID,
+                            "status": "SUCCESS",
+                            "response": "",
+                            "denied_actions": [{"action": "mcp", "display_name": "McpTool"}],
+                        },
+                    }
+                )
+            ]
+        )
+        errors = _events_of(events, "error")
+        self.assertEqual(len(errors), 1)
+        self.assertIn("McpTool", errors[0]["message"])
 
     def test_invalid_inputs_rejected(self):
         provider = AntigravityProvider()

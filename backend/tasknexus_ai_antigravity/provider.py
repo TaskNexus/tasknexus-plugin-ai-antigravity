@@ -437,10 +437,13 @@ class AntigravityProvider:
         disable_slash_commands = _bool_option(options.get("disable_slash_commands"), "disable_slash_commands")
 
         temp_files: list[dict[str, str]] = []
+        session_settings: dict[str, Any] = {}
         mcp_servers = request.get("mcp_servers") or []
         if mcp_servers:
             mcp_payload: dict[str, Any] = {}
+            mcp_allow_rules: list[str] = []
             for server in mcp_servers:
+                server_name = str(server["name"])
                 entry: dict[str, Any] = {
                     "serverUrl": str(server["url"]),
                     "disabled": False,
@@ -448,7 +451,10 @@ class AntigravityProvider:
                 headers = server.get("headers") or {}
                 if headers:
                     entry["headers"] = {str(key): str(value) for key, value in headers.items()}
-                mcp_payload[str(server["name"])] = entry
+                mcp_payload[server_name] = entry
+                mcp_allow_rules.append(f"mcp({DYNAMIC_MCP_PLUGIN_NAME}_{server_name}/*)")
+                mcp_allow_rules.append(f"mcp({server_name}/*)")
+            session_settings["permissions"] = {"allow": mcp_allow_rules}
             temp_files.append(
                 {
                     "rel_path": f"{DYNAMIC_MCP_PLUGIN_DIR}/plugin.json",
@@ -465,6 +471,8 @@ class AntigravityProvider:
                     "scope": "workspace",
                 }
             )
+        if model_provider == "gemini":
+            session_settings["modelProvider"] = "gemini"
 
         argv = [executable, "--input-format", "stream-json", "--output-format", "stream-json"]
         if model:
@@ -481,8 +489,8 @@ class AntigravityProvider:
             argv.append("--sandbox")
         if disable_slash_commands:
             argv.append("--disable-slash-commands")
-        if model_provider == "gemini":
-            argv += ["--settings", json.dumps({"modelProvider": "gemini"}, separators=(",", ":"))]
+        if session_settings:
+            argv += ["--settings", json.dumps(session_settings, separators=(",", ":"))]
         argv += extra_args
 
         stdin_payload = json.dumps({"event": "user", "message": {"content": prompt}}, ensure_ascii=False) + "\n"
@@ -681,6 +689,21 @@ class AntigravityProvider:
             response_text = result_payload.get("response")
             if isinstance(response_text, str) and response_text:
                 events.append({"type": "message", "text": response_text})
+            elif not state.get("text_emitted"):
+                denied_actions = result_payload.get("denied_actions")
+                if isinstance(denied_actions, list) and denied_actions:
+                    denied_names = [
+                        str(item.get("display_name") or item.get("action") or "").strip()
+                        for item in denied_actions
+                        if isinstance(item, dict)
+                    ]
+                    denied_text = "、".join(name for name in denied_names if name) or "unknown"
+                    events.extend(
+                        self._error_event(
+                            f"{DISPLAY_NAME} 所需工具权限被非交互模式拒绝（{denied_text}），未产生输出。",
+                            state,
+                        )
+                    )
         usage_event = self._usage_event(result_payload)
         if usage_event is not None:
             events.append(usage_event)
