@@ -57,7 +57,7 @@ class MetadataTests(unittest.TestCase):
         self.assertEqual(metadata["default_executable"], "agy")
         self.assertTrue(metadata["supports_native_session"])
         self.assertTrue(metadata["supports_model_override"])
-        self.assertFalse(metadata["supports_dynamic_mcp"])
+        self.assertTrue(metadata["supports_dynamic_mcp"])
         self.assertIn("gemini-4-neon-high", metadata["suggested_models"])
         self.assertEqual(metadata["secret_env_keys"], ["GEMINI_API_KEY"])
         self.assertEqual(
@@ -190,11 +190,59 @@ class BuildCommandTests(unittest.TestCase):
         )
         self.assertEqual(command["argv"], BASE_ARGV)
 
-    def test_dynamic_mcp_rejected(self):
-        with self.assertRaises(ValueError):
-            AntigravityProvider().build_command(
-                _request(mcp_servers=[{"name": "kb", "transport": "http", "url": "http://localhost/mcp"}])
+    def test_dynamic_mcp_generates_workspace_plugin_temp_files(self):
+        command = AntigravityProvider().build_command(
+            _request(
+                mcp_servers=[
+                    {
+                        "name": "tasknexus",
+                        "transport": "http",
+                        "url": "https://tn.example.com/mcp",
+                        "headers": {
+                            "Authorization": "Bearer secret-token",
+                            "X-TaskNexus-MCP-Tools": "autotest_perf_*",
+                        },
+                    },
+                    {
+                        "name": "kb",
+                        "transport": "http",
+                        "url": "http://localhost/mcp",
+                    },
+                ]
             )
+        )
+        self.assertEqual(command["argv"], BASE_ARGV)
+        temp_files = command.get("temp_files") or []
+        self.assertEqual(len(temp_files), 2)
+        by_path = {item["rel_path"]: item for item in temp_files}
+        plugin_file = by_path[".agents/plugins/__tasknexus_dynamic_mcp__/plugin.json"]
+        mcp_file = by_path[".agents/plugins/__tasknexus_dynamic_mcp__/mcp_config.json"]
+        self.assertEqual(plugin_file["scope"], "workspace")
+        self.assertEqual(plugin_file["mode"], "0600")
+        self.assertEqual(json.loads(plugin_file["content"]), {"name": "__tasknexus_dynamic_mcp__"})
+        self.assertEqual(mcp_file["scope"], "workspace")
+        self.assertEqual(mcp_file["mode"], "0600")
+        self.assertEqual(
+            json.loads(mcp_file["content"]),
+            {
+                "mcpServers": {
+                    "tasknexus": {
+                        "serverUrl": "https://tn.example.com/mcp",
+                        "disabled": False,
+                        "headers": {
+                            "Authorization": "Bearer secret-token",
+                            "X-TaskNexus-MCP-Tools": "autotest_perf_*",
+                        },
+                    },
+                    "kb": {
+                        "serverUrl": "http://localhost/mcp",
+                        "disabled": False,
+                    },
+                }
+            },
+        )
+        plain_command = AntigravityProvider().build_command(_request())
+        self.assertNotIn("temp_files", plain_command)
 
     def test_invalid_inputs_rejected(self):
         provider = AntigravityProvider()

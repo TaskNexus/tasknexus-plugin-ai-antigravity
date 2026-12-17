@@ -12,6 +12,8 @@ PROVIDER_KEY = "antigravity"
 SERVICE_NAME = f"ai.provider.{PROVIDER_KEY}"
 DISPLAY_NAME = "Antigravity CLI"
 DEFAULT_EXECUTABLE = "agy"
+DYNAMIC_MCP_PLUGIN_NAME = "__tasknexus_dynamic_mcp__"
+DYNAMIC_MCP_PLUGIN_DIR = f".agents/plugins/{DYNAMIC_MCP_PLUGIN_NAME}"
 STDERR_TAIL_CHARS = 2000
 
 OPTION_DEFAULT = "default"
@@ -35,7 +37,7 @@ _METADATA: dict[str, Any] = {
     "default_runner": "vpn",
     "supports_native_session": True,
     "supports_model_override": True,
-    "supports_dynamic_mcp": False,
+    "supports_dynamic_mcp": True,
     "supported_presets": {
         "execution_mode": ["read_only", "workspace_edit", "auto"],
         "reasoning_effort": ["low", "medium", "high", "max"],
@@ -434,8 +436,35 @@ class AntigravityProvider:
         sandbox = _bool_option(options.get("sandbox"), "sandbox")
         disable_slash_commands = _bool_option(options.get("disable_slash_commands"), "disable_slash_commands")
 
-        if request.get("mcp_servers"):
-            raise ValueError(f"{DISPLAY_NAME} 暂不支持按次动态挂载 MCP 服务。")
+        temp_files: list[dict[str, str]] = []
+        mcp_servers = request.get("mcp_servers") or []
+        if mcp_servers:
+            mcp_payload: dict[str, Any] = {}
+            for server in mcp_servers:
+                entry: dict[str, Any] = {
+                    "serverUrl": str(server["url"]),
+                    "disabled": False,
+                }
+                headers = server.get("headers") or {}
+                if headers:
+                    entry["headers"] = {str(key): str(value) for key, value in headers.items()}
+                mcp_payload[str(server["name"])] = entry
+            temp_files.append(
+                {
+                    "rel_path": f"{DYNAMIC_MCP_PLUGIN_DIR}/plugin.json",
+                    "content": json.dumps({"name": DYNAMIC_MCP_PLUGIN_NAME}, ensure_ascii=False),
+                    "mode": "0600",
+                    "scope": "workspace",
+                }
+            )
+            temp_files.append(
+                {
+                    "rel_path": f"{DYNAMIC_MCP_PLUGIN_DIR}/mcp_config.json",
+                    "content": json.dumps({"mcpServers": mcp_payload}, ensure_ascii=False),
+                    "mode": "0600",
+                    "scope": "workspace",
+                }
+            )
 
         argv = [executable, "--input-format", "stream-json", "--output-format", "stream-json"]
         if model:
@@ -457,7 +486,10 @@ class AntigravityProvider:
         argv += extra_args
 
         stdin_payload = json.dumps({"event": "user", "message": {"content": prompt}}, ensure_ascii=False) + "\n"
-        return {"argv": argv, "stdin": stdin_payload}
+        result: dict[str, Any] = {"argv": argv, "stdin": stdin_payload}
+        if temp_files:
+            result["temp_files"] = temp_files
+        return result
 
     def parse_stdout_line(self, line: str, state: dict[str, Any]) -> list[dict[str, Any]]:
         try:

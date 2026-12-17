@@ -63,10 +63,10 @@ agy --input-format stream-json --output-format stream-json \
 
 ## MCP 配置位置
 
-`supports_dynamic_mcp = false`。MCP 服务器在 Antigravity 自身配置中维护：
+`supports_dynamic_mcp = true`。
 
-- 全局：`<home_dir>/.gemini/config/mcp_config.json`
-- 工作区：`<cwd>/.agents/mcp_config.json`
+- 动态挂载（按次运行）：通过底座 `temp_files`（`scope = "workspace"`）在执行工作区写入临时插件 `.agents/plugins/__tasknexus_dynamic_mcp__/{plugin.json, mcp_config.json}`，敏感 `headers` 经 `TASKNEXUS_AI_SECRET_*` 占位符抽离传输，进程退出后自动清理，不污染共享 `HOME` 或仓库原有 `.agents/mcp_config.json`。
+- 静态配置：`<home_dir>/.gemini/config/mcp_config.json` 或 `<cwd>/.agents/mcp_config.json`。
 
 ## 开发与测试
 
