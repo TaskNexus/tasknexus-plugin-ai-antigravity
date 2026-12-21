@@ -100,7 +100,7 @@ class AntigravityModuleProvider:
 
 class AiAntigravityPlugin(TaskNexusPlugin):
     plugin_id = PLUGIN_ID
-    name = "AI Agent：Antigravity CLI"
+    name = DISPLAY_NAME
     version = "2.1.0"
     description = "为 AI 底座插件提供 Google Antigravity CLI（agy）适配：命令构造、stream-json 解析与原生续聊。"
 

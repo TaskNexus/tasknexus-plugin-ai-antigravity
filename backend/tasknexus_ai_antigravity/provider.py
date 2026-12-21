@@ -10,7 +10,7 @@ from typing import Any
 
 PROVIDER_KEY = "antigravity"
 SERVICE_NAME = f"ai.provider.{PROVIDER_KEY}"
-DISPLAY_NAME = "Antigravity CLI"
+DISPLAY_NAME = "Antigravity"
 DEFAULT_EXECUTABLE = "agy"
 DYNAMIC_MCP_PLUGIN_NAME = "__tasknexus_dynamic_mcp__"
 DYNAMIC_MCP_PLUGIN_DIR = f".agents/plugins/{DYNAMIC_MCP_PLUGIN_NAME}"

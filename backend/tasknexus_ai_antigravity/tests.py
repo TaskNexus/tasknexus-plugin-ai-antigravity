@@ -52,7 +52,7 @@ class MetadataTests(unittest.TestCase):
     def test_metadata_fields(self):
         metadata = AntigravityProvider().get_metadata()
         self.assertEqual(metadata["provider"], "antigravity")
-        self.assertEqual(metadata["display_name"], "Antigravity CLI")
+        self.assertEqual(metadata["display_name"], "Antigravity")
         self.assertEqual(metadata["icon"], "icon-[ri--planet-line]")
         self.assertEqual(metadata["default_executable"], "agy")
         self.assertTrue(metadata["supports_native_session"])
